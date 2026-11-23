@@ -5,66 +5,83 @@ import pandas as pd
 CANDIDATES=("MEA-P","MEA","Oficial","Naive")
 
 def evaluate_models(product, close, blocks, forecast_fn, known_fn):
-    """Backtest rolling h1..h3 sem usar alvos posteriores ao fechamento.
-    Todos os concorrentes são avaliados nos MESMOS pares origem/alvo.
-    Esta é uma implementação complementar; homologar contra o notebook final.
+    """Validação rolante por origem/mês-alvo, incluindo PRÉ-LANÇAMENTO.
+
+    Alinha MEA, MEA-P e Oficial nos mesmos pares de teste, como a Tabela 4.2.
+    Naive permanece disponível apenas como comparação complementar: exige
+    vendas próprias e NÃO pode excluir as previsões antes do lançamento.
+    A seleção completa de 23 métodos continua sendo a do notebook do TCC.
     """
     from smartlaunch_core import SHEETS, ANALOG
     pv=blocks[SHEETS[product]]["PV"]
     actual=known_fn(pv,close)
     if actual.empty:
         return pd.DataFrame(), pd.DataFrame(), None
-    start=actual.index.min()
-    observations={}
+    primary=("MEA-P","MEA","Oficial") if ANALOG.get(product) else ("Oficial",)
+    predictions={}
     for origin in sorted(pv.index):
-        if origin < start or origin >= close:
+        if origin >= close or origin+1 not in pv.index:
             continue
-        if not (actual.index<=origin).any():
-            continue
-        targets=[origin+h for h in (1,2,3) if origin+h in actual.index]
+        targets=[origin+h for h in (1,2,3)
+                 if origin+h in actual.index and actual[origin+h]>0]
         if not targets:
             continue
         for model in CANDIDATES:
-            if model in ("MEA", "MEA-P") and not ANALOG.get(product):
+            if model in ("MEA","MEA-P") and not ANALOG.get(product):
                 continue
             try:
-                pred=forecast_fn(product,targets,origin,blocks,model=model)
+                vals=forecast_fn(product,targets,origin,blocks,model=model)
             except (ValueError,KeyError,IndexError,TypeError):
                 continue
-            for target,value in zip(targets,pred):
-                if np.isfinite(value) and np.isfinite(actual[target]) and actual[target]>0:
-                    observations[(origin,target,model)]=float(value)
-    if not observations:
-        return pd.DataFrame(),pd.DataFrame(),None
-    pairs=set((o,t) for o,t,m in observations)
-    eligible_candidates = tuple(m for m in CANDIDATES if m not in ("MEA","MEA-P") or ANALOG.get(product))
-    common=[(o,t) for o,t in sorted(pairs) if all((o,t,m) in observations for m in eligible_candidates)]
-    records=[]
-    for origin,target in common:
-        for model in eligible_candidates:
-            actual_value=float(actual[target])
-            predicted=observations[(origin,target,model)]
-            records.append(dict(Origem=str(origin),Alvo=str(target),Horizonte=(target-origin).n,
-                                Modelo=model,Real=actual_value,Previsto=predicted,
-                                Erro=actual_value-predicted,
-                                APE=100*abs(actual_value-predicted)/actual_value))
-    detail=pd.DataFrame(records)
+            for target,value in zip(targets,vals):
+                if np.isfinite(value):
+                    predictions[(origin,target,model)]=float(value)
+    # Pares comuns só entre candidatos que podem prever antes da venda.
+    # Não incluir Naive nesta interseção: isso apagaria o pré-lançamento.
+    pairs=sorted({(o,t) for o,t,m in predictions
+                  if all((o,t,model) in predictions for model in primary)})
+    rows=[]
+    for origin,target in pairs:
+        actual_value=float(actual[target])
+        for model in primary:
+            predicted=predictions[(origin,target,model)]
+            rows.append(dict(Origem=str(origin),Alvo=str(target),
+                             Horizonte=(target-origin).n,Modelo=model,
+                             Real=actual_value,Previsto=predicted,
+                             Erro=actual_value-predicted,
+                             APE=100*abs(actual_value-predicted)/actual_value))
+    # Naive exibido apenas nos pares onde há previsão, com sua amostra própria.
+    for origin,target in pairs:
+        if (origin,target,"Naive") not in predictions:
+            continue
+        actual_value=float(actual[target])
+        predicted=predictions[(origin,target,"Naive")]
+        rows.append(dict(Origem=str(origin),Alvo=str(target),
+                         Horizonte=(target-origin).n,Modelo="Naive",
+                         Real=actual_value,Previsto=predicted,
+                         Erro=actual_value-predicted,
+                         APE=100*abs(actual_value-predicted)/actual_value))
+    detail=pd.DataFrame(rows)
     if detail.empty:
         return detail,pd.DataFrame(),None
-    rows=[]
+    ranking=[]
     for model,g in detail.groupby("Modelo",sort=False):
-        errors=g["Erro"].to_numpy()
-        rows.append({"Modelo":model,"MAPE (%)":round(float(g["APE"].mean()),2),
-                     "MAE":round(float(np.abs(errors).mean()),1),
-                     "RMSE":round(float(np.sqrt(np.mean(errors**2))),1),
-                     "Viés (un.)":round(float(errors.mean()),1),
-                     "Previsões":len(g),"Fechamentos":g["Origem"].nunique(),
-                     "Meses-alvo":g["Alvo"].nunique(),
-                     "Elegível":len(g)>=3 and g["Origem"].nunique()>=2})
-    ranking=pd.DataFrame(rows).sort_values(["Elegível","MAPE (%)"],ascending=[False,True]).reset_index(drop=True)
+        errors=g["Erro"].to_numpy(float)
+        comparable=model in primary and len(g)==len(pairs)
+        ranking.append({"Modelo":model,
+                        "MAPE (%)":round(float(g["APE"].mean()),2),
+                        "MAE":round(float(np.abs(errors).mean()),1),
+                        "RMSE":round(float(np.sqrt(np.mean(errors**2))),1),
+                        "Viés (un.)":round(float(errors.mean()),1),
+                        "Previsões":len(g),"Fechamentos":g["Origem"].nunique(),
+                        "Meses-alvo":g["Alvo"].nunique(),
+                        "Elegível":comparable and len(g)>=3 and g["Origem"].nunique()>=2})
+    ranking=pd.DataFrame(ranking).sort_values(["Elegível","MAPE (%)"],
+                                                 ascending=[False,True]).reset_index(drop=True)
     eligible=ranking[ranking["Elegível"]]
     winner=str(eligible.iloc[0]["Modelo"]) if not eligible.empty else None
     return detail,ranking,winner
+
 
 def monthly_alert_rows(result, limit=180, threshold=.20, warning=.025):
     """Distingue avisos (>2,5%) de alertas (>20%) na janela crítica."""
