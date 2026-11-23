@@ -20,6 +20,7 @@ jobs:
       - run: PYTHONPATH=. python tests/test_historical_validation.py
       - run: PYTHONPATH=. python tests/test_early_closure.py
       - run: PYTHONPATH=. python tests/test_alert_rules.py
+      - run: PYTHONPATH=. python tests/test_notebook_parity_rules.py
       - run: PYTHONPATH=. python tests/test_monthly.py
       - run: PYTHONPATH=. python tests/test_smoke.py
       - run: PYTHONPATH=. python tests/test_visuals.py

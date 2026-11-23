@@ -172,12 +172,59 @@ def pipe_index(blocks,c):
     if not ix:raise ValueError("São necessários benchmarks com pelo menos 6 vendas conhecidas para estimar o pipe.")
     return np.mean(ix,axis=0)
 
+def launch_month_at_close(p, c, blocks):
+    """Mês de vida sem olhar a primeira venda futura (notebook: mes_vida_alvos).
+
+    Antes da primeira venda, usa o lançamento planejado no PV da revisão c+1.
+    Depois de uma venda conhecida, usa o primeiro mês realizado positivo.
+    """
+    pv = blocks[SHEETS[p]]["PV"]
+    own = known(pv, c)
+    if not own.empty:
+        return own.index.min()
+    revision = c + 1
+    if revision not in pv.index:
+        raise ValueError("Revisão do PV indisponível para determinar lançamento planejado.")
+    row = pv.loc[revision]
+    planned = [m for m in row.index if m > c and pd.notna(row[m]) and float(row[m]) > 0]
+    if not planned:
+        raise ValueError("Sem lançamento planejado conhecido no fechamento.")
+    return min(planned)
+
+
+def analog_log_errors(p, c, blocks):
+    """Notebook, célula 73: erros log10 leave-one-out dos primeiros 8 meses.
+
+    Cada benchmark é previsto com os demais benchmarks DO MESMO produto.
+    O índice de pipe usa somente benchmarks conhecidos até c.
+    """
+    benches = ANALOG.get(p, [])
+    if len(benches) < 2:
+        return np.array([], dtype=float)
+    idx = pipe_index(blocks, c)
+    series = {b: known(blocks[b]["PV"], c).to_numpy(float) for b in benches}
+    def adjusted_level(values):
+        a = np.log10(values.copy())
+        a[:min(3, len(a))] -= idx[:min(3, len(a))]
+        return float(a.mean())
+    residuals = []
+    for b in benches:
+        other = [o for o in benches if o != b and len(series[o]) > 0
+                 and np.all(series[o] > 0)]
+        values = series[b]
+        if not other or len(values) == 0 or np.any(values <= 0):
+            continue
+        level = float(np.mean([adjusted_level(series[o]) for o in other]))
+        for k in range(1, min(9, len(values) + 1)):
+            predicted = 10 ** (level + (idx[k-1] if k <= 3 else 0.0))
+            residuals.append(float(np.log10(values[k-1] / predicted)))
+    return np.asarray(residuals, dtype=float)
+
+
 def forecast(p,months,c,blocks,model=None):
     model=model or MODEL[p]
     sheet=SHEETS[p]; own=known(blocks[sheet]["PV"],c)
-    historical=known(blocks[sheet]["PV"],max(blocks[sheet]["PV"].index))
-    start=historical.index.min() if not historical.empty else None
-    if start is None or pd.isna(start):raise ValueError(f"{p}: sem venda realizada.")
+    start=launch_month_at_close(p,c,blocks)
     if model=="Naive":
         if own.empty:raise ValueError(f"{p}: Naive exige vendas conhecidas.")
         return np.repeat(float(own.iloc[-1]),len(months))
@@ -274,28 +321,47 @@ def simulate(p,c,blocks,base,method="Normal (0, s)",persistent=False,operational
     center=forecast(p,months,c,blocks,model=operational_model)
     if not np.isfinite(center).all():raise ValueError("Faltam previsões centrais na revisão.")
     errors,num=history_errors(p,c,blocks,model=operational_model)
-    if num<2:raise ValueError(f"Apenas {num} erros de arranque conhecidos. Simulação indisponível (mínimo 2).")
-    sd=float(np.std(errors,ddof=1))
-    # Mesmo esquema de sorteio do notebook: seed + CRC32 de
-    # produto, fechamento e nome interno do modelo, por mês.
     model_used=operational_model or MODEL[p]
-    chave=f"{p}{c}{CHAVE_SORTEIO.get(model_used,model_used)}est"
-    rng=np.random.default_rng(SEED+zlib.crc32(chave.encode())%100000)
-    def draw():
+    if num < 2:
+        # Notebook, célula 73: antes de haver dois erros próprios conferidos,
+        # usa erros log10 leave-one-out dos análogos, como ruído multiplicativo.
+        # P2 tem um único análogo: não inventar uma dispersão.
+        errors=analog_log_errors(p,c,blocks)
+        if len(errors)<2:
+            raise ValueError(f"Sem erros suficientes: {num} erro(s) próprio(s) e {len(errors)} erro(s) dos análogos.")
+        sd=float(np.std(errors,ddof=1))
+        chave=f"{p}{c}{CHAVE_SORTEIO.get(model_used,model_used)}pre"
+        rng=np.random.default_rng(SEED+zlib.crc32(chave.encode())%100000)
         if method=="Normal (0, s)":
-            return rng.normal(0.0,sd,N)
-        return rng.choice(errors-errors.mean(),N)
-    if persistent:
-        eps=np.repeat(draw()[:,None],len(months),axis=1)
+            draw=lambda: rng.normal(0.0,sd,N)
+        else:
+            draw=lambda: rng.choice(errors-errors.mean(),N)
+        if persistent:
+            eps=np.repeat(draw()[:,None],len(months),axis=1)
+        else:
+            eps=np.column_stack([draw() for _ in months])
+        dm=center[None,:]*np.power(10.0,eps)
+        error_source="análogos (log10, leave-one-out)"
     else:
-        eps=np.column_stack([draw() for _ in months])
-    dm=np.maximum(center+eps,0)
+        sd=float(np.std(errors,ddof=1))
+        chave=f"{p}{c}{CHAVE_SORTEIO.get(model_used,model_used)}est"
+        rng=np.random.default_rng(SEED+zlib.crc32(chave.encode())%100000)
+        def draw():
+            if method=="Normal (0, s)":
+                return rng.normal(0.0,sd,N)
+            return rng.choice(errors-errors.mean(),N)
+        if persistent:
+            eps=np.repeat(draw()[:,None],len(months),axis=1)
+        else:
+            eps=np.column_stack([draw() for _ in months])
+        dm=np.maximum(center+eps,0)
+        error_source="erros próprios do arranque"
     stock,lost,cov=balance(e0,production,dm)
     days,lt=base[p];ltm=math.ceil(lt*7/30);window=ltm+math.ceil(days/30)+1
     active=np.array([j<window for j in range(len(months))])
     evaluated=np.array([j<len(months)-1 for j in range(len(months))])
     return dict(months=months,production=production,e0=e0,center=center,errors=errors,sd=sd,dm=dm,stock=stock,lost=lost,cov=cov,active=active,ltm=ltm,window=window,
-                evaluated=evaluated,model=model_used)
+                evaluated=evaluated,model=model_used,error_source=error_source)
 
 def impacts(res,p,new_plan,baseline):
     s,l,c=balance(res["e0"],new_plan,res["dm"])
